@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
+from runner import make_grade_cache_key, run_tests, validate_problem_structure
 
 import streamlit as st
 from code_editor import code_editor
@@ -789,13 +790,24 @@ with right_col:
             st.error(missing_key_msg)
         else:
             active_code = st.session_state.get("user_code", problem.starter_code)
-            with st.spinner("Grading..."):
-                passed, results = run_tests(
-                    active_code,
-                    problem.function_name,
-                    [case.model_dump() for case in problem.test_cases],
-                    active_api_key,
-                )
+            cases_payload = [case.model_dump() for case in problem.test_cases]
+            cache_key = make_grade_cache_key(active_code, problem.function_name, cases_payload)
+            cache = st.session_state.setdefault("grade_cache", {})
+
+            if cache_key in cache:
+                passed, results = cache[cache_key]
+            else:
+                with st.spinner("Grading..."):
+                    passed, results = run_tests(
+                        active_code,
+                        problem.function_name,
+                        cases_payload,
+                        active_api_key,
+                    )
+                if not (len(results) == 1 and "error" in results[0]):
+                    cache[cache_key] = (passed, results)
+                    if len(cache) > 200:
+                        cache.pop(next(iter(cache)))
             st.session_state["results"] = (passed, results)
             if current_entry is not None:
                 if passed or not current_entry.get("passed"):
