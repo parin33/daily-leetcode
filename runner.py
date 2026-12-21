@@ -3,7 +3,7 @@ import json
 import math
 from google import genai
 from pydantic import BaseModel, Field
-
+import hashlib
 
 class CaseGrade(BaseModel):
     index: int = Field(description="1-based index of the test case")
@@ -67,6 +67,24 @@ def validate_problem_structure(problem) -> bool:
             return False
     return True
 
+def make_grade_cache_key(code: str, function_name: str, test_cases: list[dict]) -> str:
+    payload = json.dumps(
+        {
+            "code": code,
+            "function_name": function_name,
+            "test_cases": [
+                {
+                    "args_json": c["args_json"],
+                    "expected_json": c["expected_json"],
+                    "is_hidden": c["is_hidden"],
+                }
+                for c in test_cases
+            ],
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 def run_tests(
     code: str,
