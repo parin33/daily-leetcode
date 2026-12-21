@@ -1,4 +1,5 @@
 import ast
+import hmac
 import html
 import json
 import pprint
@@ -100,6 +101,13 @@ class CodingProblem(BaseModel):
 def inject_styles() -> None:
     if CSS_FILE.exists():
         st.html(f"<style>{CSS_FILE.read_text(encoding='utf-8')}</style>")
+
+
+def get_secret(name: str) -> str:
+    try:
+        return str(st.secrets.get(name, "")).strip()
+    except Exception:
+        return ""
 
 
 def load_history() -> list[dict]:
@@ -316,6 +324,10 @@ if streak_days > 0:
 if "problem" not in st.session_state and history:
     activate_problem(history[-1])
 
+server_api_key = get_secret("GEMINI_API_KEY")
+app_password = get_secret("APP_PASSWORD")
+has_passphrase = bool(app_password and server_api_key)
+
 with st.sidebar:
     st.html(
         f'<p class="wordmark">daily-leetcode</p>'
@@ -323,17 +335,27 @@ with st.sidebar:
     )
 
     st.html('<p class="section-label">API Key</p>')
-    api_key = st.text_input(
-        "Gemini API Key",
-        type="password",
-        placeholder="Paste your Gemini API key",
-        label_visibility="collapsed",
-        key="api_key_input",
-    ).strip()
-    if api_key:
-        st.session_state["api_key"] = api_key
+    if server_api_key and not app_password:
+        st.session_state["api_key"] = server_api_key
+        st.caption("Using local secrets.toml")
     else:
-        st.session_state.pop("api_key", None)
+        entered = st.text_input(
+            "Passphrase or API Key" if has_passphrase else "Gemini API Key",
+            type="password",
+            placeholder="Passphrase or API key" if has_passphrase else "Paste your Gemini API key",
+            label_visibility="collapsed",
+            key="api_key_input",
+        ).strip()
+        if entered:
+            if has_passphrase and hmac.compare_digest(
+                entered.encode("utf-8"), app_password.encode("utf-8")
+            ):
+                st.session_state["api_key"] = server_api_key
+                st.caption("Unlocked owner key.")
+            else:
+                st.session_state["api_key"] = entered
+        else:
+            st.session_state.pop("api_key", None)
 
     st.divider()
     st.html('<p class="section-label">New Problem</p>')
@@ -426,10 +448,15 @@ with st.sidebar:
     st.caption("Theme: open ⋮ menu → Settings → Theme (Light / Dark / System).")
 
 active_api_key = st.session_state.get("api_key", "")
+missing_key_msg = (
+    "Enter the passphrase or your Gemini API key in the sidebar first."
+    if has_passphrase
+    else "Enter your Gemini API key in the sidebar first."
+)
 
 if generate_clicked:
     if not active_api_key:
-        st.error("Enter your Gemini API key in the sidebar first.")
+        st.error(missing_key_msg)
     else:
         last_topic = history[-1]["problem"]["topic"] if history else None
         recent_titles = [entry["problem"]["title"] for entry in history[-15:]]
@@ -459,10 +486,20 @@ if generate_clicked:
             st.error(f"Generation failed: {exc}")
 
 if "problem" not in st.session_state:
-    st.markdown(
-        "Enter your **Gemini API key** in the sidebar (stored only in this browser session), "
-        "then click **Generate** — or import a saved `history.json`."
-    )
+    if server_api_key and not app_password:
+        st.markdown(
+            "Click **Generate** in the sidebar to start — or import a saved `history.json`."
+        )
+    elif has_passphrase:
+        st.markdown(
+            "Enter the **passphrase** or your **Gemini API key** in the sidebar "
+            "(stored only in this browser session), then click **Generate** — or import a saved `history.json`."
+        )
+    else:
+        st.markdown(
+            "Enter your **Gemini API key** in the sidebar (stored only in this browser session), "
+            "then click **Generate** — or import a saved `history.json`."
+        )
     st.stop()
 
 problem = st.session_state["problem"]
@@ -584,7 +621,7 @@ with right_col:
 
     if run_clicked:
         if not active_api_key:
-            st.error("Enter your Gemini API key in the sidebar first.")
+            st.error(missing_key_msg)
         else:
             active_code = st.session_state.get("user_code", problem.starter_code)
             with st.spinner("Grading..."):
