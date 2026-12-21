@@ -23,6 +23,7 @@ st.set_page_config(
 )
 
 CSS_FILE = Path("assets/styles.css")
+HISTORY_FILE = Path("history.json")
 
 DS_ML_TOPICS = [
     "Data Wrangling and Cleaning",
@@ -110,14 +111,6 @@ def get_secret(name: str) -> str:
         return ""
 
 
-def load_history() -> list[dict]:
-    return st.session_state.setdefault("history", [])
-
-
-def save_history(history: list[dict]) -> None:
-    st.session_state["history"] = history
-
-
 def sanitize_imported_history(raw_data) -> list[dict]:
     if not isinstance(raw_data, list):
         raise ValueError("History file must be a JSON array.")
@@ -143,6 +136,34 @@ def sanitize_imported_history(raw_data) -> list[dict]:
             "problem": problem.model_dump(),
         })
     return cleaned
+
+
+def load_history(is_owner: bool) -> list[dict]:
+    if is_owner:
+        if not HISTORY_FILE.exists():
+            return []
+        try:
+            raw_data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+            return sanitize_imported_history(raw_data)
+        except Exception:
+            return []
+    return st.session_state.setdefault("history", [])
+
+
+def save_history(history: list[dict], is_owner: bool) -> None:
+    st.session_state["history"] = history
+    if is_owner:
+        tmp_file = HISTORY_FILE.with_name(f"{HISTORY_FILE.stem}_{uuid4().hex[:6]}.tmp")
+        tmp_file.write_text(
+            json.dumps(history, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        tmp_file.replace(HISTORY_FILE)
+
+
+def clear_active_problem() -> None:
+    for key in ("problem", "current_id", "results", "editor_seed", "user_code"):
+        st.session_state.pop(key, None)
 
 
 def pick_random_topic(focus: str, last_topic: str | None = None) -> str:
@@ -312,31 +333,20 @@ def generate_problem(
 
 
 inject_styles()
-history = load_history()
-
-total_count = len(history)
-solved_count = sum(1 for entry in history if entry.get("passed"))
-streak_days = compute_streak(history)
-stats_line = f"{solved_count}/{total_count} solved"
-if streak_days > 0:
-    stats_line = f"{stats_line} · {streak_days}d streak"
-
-if "problem" not in st.session_state and history:
-    activate_problem(history[-1])
 
 server_api_key = get_secret("GEMINI_API_KEY")
 app_password = get_secret("APP_PASSWORD")
 has_passphrase = bool(app_password and server_api_key)
+is_owner = False
 
 with st.sidebar:
-    st.html(
-        f'<p class="wordmark">daily-leetcode</p>'
-        f'<p class="quiet-meta">{stats_line}</p>'
-    )
+    st.html('<p class="wordmark">daily-leetcode</p>')
+    stats_slot = st.empty()
 
     st.html('<p class="section-label">API Key</p>')
     if server_api_key and not app_password:
         st.session_state["api_key"] = server_api_key
+        is_owner = True
         st.caption("Using local secrets.toml")
     else:
         entered = st.text_input(
@@ -351,11 +361,34 @@ with st.sidebar:
                 entered.encode("utf-8"), app_password.encode("utf-8")
             ):
                 st.session_state["api_key"] = server_api_key
-                st.caption("Unlocked owner key.")
+                is_owner = True
+                st.caption("Unlocked owner key (history.json).")
             else:
                 st.session_state["api_key"] = entered
         else:
             st.session_state.pop("api_key", None)
+
+    prev_owner = st.session_state.get("is_owner", False)
+    if prev_owner != is_owner:
+        st.session_state["is_owner"] = is_owner
+        clear_active_problem()
+        if not is_owner:
+            st.session_state["history"] = []
+
+    history = load_history(is_owner)
+    if is_owner:
+        st.session_state["history"] = history
+
+    total_count = len(history)
+    solved_count = sum(1 for entry in history if entry.get("passed"))
+    streak_days = compute_streak(history)
+    stats_line = f"{solved_count}/{total_count} solved"
+    if streak_days > 0:
+        stats_line = f"{stats_line} · {streak_days}d streak"
+    stats_slot.html(f'<p class="quiet-meta">{stats_line}</p>')
+
+    if "problem" not in st.session_state and history:
+        activate_problem(history[-1])
 
     st.divider()
     st.html('<p class="section-label">New Problem</p>')
@@ -436,10 +469,8 @@ with st.sidebar:
         st.session_state["last_import_id"] = uploaded.file_id
         try:
             imported = sanitize_imported_history(json.loads(uploaded.getvalue().decode("utf-8")))
-            save_history(imported)
-            st.session_state.pop("problem", None)
-            st.session_state.pop("current_id", None)
-            st.session_state.pop("results", None)
+            save_history(imported, is_owner)
+            clear_active_problem()
             st.rerun()
         except Exception as exc:
             st.error(f"Invalid history file: {exc}")
@@ -479,7 +510,7 @@ if generate_clicked:
                 "problem": new_problem.model_dump(),
             }
             history.append(new_entry)
-            save_history(history)
+            save_history(history, is_owner)
             activate_problem(new_entry)
             st.rerun()
         except Exception as exc:
@@ -526,10 +557,8 @@ with left_col:
             help="Delete from history",
         ):
             history = [entry for entry in history if entry["id"] != current_id]
-            save_history(history)
-            st.session_state.pop("problem", None)
-            st.session_state.pop("current_id", None)
-            st.session_state.pop("results", None)
+            save_history(history, is_owner)
+            clear_active_problem()
             st.rerun()
 
     tab_desc, tab_hints, tab_sol = st.tabs(["Description", "Hints", "Solution"])
@@ -638,7 +667,7 @@ with right_col:
                 if passed and not current_entry.get("passed"):
                     current_entry["passed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
                 current_entry["passed"] = current_entry.get("passed", False) or passed
-                save_history(history)
+                save_history(history, is_owner)
                 st.rerun()
 
     st.divider()
