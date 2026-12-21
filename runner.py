@@ -6,8 +6,8 @@ import os
 import subprocess
 import sys
 import tempfile
-from typing import Any
 from pathlib import Path
+from typing import Any
 
 from google import genai
 from pydantic import BaseModel, Field
@@ -270,7 +270,8 @@ def run_tests(
     function_name: str,
     test_cases: list[dict],
     api_key: str,
+    allow_local: bool = False,
 ) -> tuple[bool, list[dict]]:
-    if is_local_environment():
+    if allow_local and is_local_environment():
         return run_tests_local(code, function_name, test_cases)
     return run_tests_trace(code, function_name, test_cases, api_key)

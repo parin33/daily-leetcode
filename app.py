@@ -9,14 +9,18 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
-from runner import make_grade_cache_key, run_tests, validate_problem_structure
 
 import streamlit as st
 from code_editor import code_editor
 from google import genai
 from pydantic import BaseModel, Field
 
-from runner import run_tests, validate_problem_structure
+from runner import (
+    is_local_environment,
+    make_grade_cache_key,
+    run_tests,
+    validate_problem_structure,
+)
 
 st.set_page_config(
     page_title="daily-leetcode",
@@ -739,14 +743,27 @@ with left_col:
             st.code(problem.solution_code, language="python", line_numbers=True, wrap_lines=True)
             st.markdown(problem.explanation)
 
+is_local = is_local_environment()
+can_run_tests = is_local or is_owner
+
 with right_col:
     bar_file, bar_run, bar_reset = st.columns([0.58, 0.24, 0.18])
     with bar_file:
         st.html('<div class="file-label">solution.py</div>')
     with bar_run:
-        run_clicked = st.button("Run Tests", type="primary", width="stretch")
+        run_clicked = st.button(
+            "Run Tests",
+            type="primary",
+            width="stretch",
+            disabled=not can_run_tests,
+        )
     with bar_reset:
         reset_clicked = st.button("Reset", width="stretch")
+
+    if not can_run_tests:
+        st.caption(
+            "Run Tests is owner-only on the hosted app. Clone the repo and run locally to execute test cases."
+        )
 
     if reset_clicked:
         st.session_state["editor_seed"] = problem.starter_code
@@ -786,7 +803,9 @@ with right_col:
         st.session_state["user_code"] = response.get("text", "")
 
     if run_clicked:
-        if not active_api_key:
+        if not can_run_tests:
+            st.error("Run Tests is owner-only on the hosted app.")
+        elif not active_api_key:
             st.error(missing_key_msg)
         else:
             active_code = st.session_state.get("user_code", problem.starter_code)
@@ -803,6 +822,7 @@ with right_col:
                         problem.function_name,
                         cases_payload,
                         active_api_key,
+                        allow_local=is_local,
                     )
                 if not (len(results) == 1 and "error" in results[0]):
                     cache[cache_key] = (passed, results)
