@@ -13,7 +13,7 @@ from code_editor import code_editor
 from google import genai
 from pydantic import BaseModel, Field
 
-from runner import run_tests
+from runner import run_tests, validate_problem_structure
 
 st.set_page_config(
     page_title="daily-leetcode",
@@ -21,7 +21,6 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-HISTORY_FILE = Path("history.json")
 CSS_FILE = Path("assets/styles.css")
 
 DS_ML_TOPICS = [
@@ -104,20 +103,38 @@ def inject_styles() -> None:
 
 
 def load_history() -> list[dict]:
-    if not HISTORY_FILE.exists():
-        return []
-    try:
-        data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except (json.JSONDecodeError, OSError):
-        return []
+    return st.session_state.setdefault("history", [])
 
 
 def save_history(history: list[dict]) -> None:
-    HISTORY_FILE.write_text(
-        json.dumps(history, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    st.session_state["history"] = history
+
+
+def sanitize_imported_history(raw_data) -> list[dict]:
+    if not isinstance(raw_data, list):
+        raise ValueError("History file must be a JSON array.")
+    cleaned = []
+    seen_ids = set()
+    for item in raw_data:
+        if not isinstance(item, dict) or "problem" not in item:
+            continue
+        try:
+            problem = CodingProblem.model_validate(item["problem"])
+        except Exception:
+            continue
+        entry_id = str(item.get("id") or uuid4().hex[:8])
+        if entry_id in seen_ids:
+            entry_id = uuid4().hex[:8]
+        seen_ids.add(entry_id)
+        cleaned.append({
+            "id": entry_id,
+            "created_at": str(item.get("created_at") or ""),
+            "passed": bool(item.get("passed", False)),
+            "passed_at": item.get("passed_at"),
+            "user_code": str(item.get("user_code") or problem.starter_code),
+            "problem": problem.model_dump(),
+        })
+    return cleaned
 
 
 def pick_random_topic(focus: str, last_topic: str | None = None) -> str:
@@ -160,7 +177,7 @@ def get_param_names(starter_code: str, function_name: str) -> list[str]:
         tree = ast.parse(starter_code)
     except SyntaxError:
         return []
-    for node in ast.walk(tree):
+    for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name == function_name:
             return [arg.arg for arg in node.args.posonlyargs + node.args.args]
     return []
@@ -232,53 +249,58 @@ def generate_problem(
     focus: str,
     topic: str,
     avoid_titles: list[str],
+    api_key: str,
     max_attempts: int = 2,
 ) -> CodingProblem:
-    client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+    if not api_key:
+        raise ValueError("Enter your Gemini API key in the sidebar first.")
+
+    client = genai.Client(api_key=api_key)
     avoid_line = (
         f"Avoid duplicating these recent problem titles: {', '.join(avoid_titles)}\n"
         if avoid_titles
         else ""
     )
 
+    last_error = None
     for _ in range(max_attempts):
-        interaction = client.interactions.create(
-            model="gemini-helium",
-            system_instruction=(
-                "You are a senior machine learning and software engineer designing "
-                "practical LeetCode-style Python coding problems. "
-                "Use Python standard library only (no numpy, pandas, scipy, or sklearn). "
-                "All function inputs and return values must be JSON-serializable "
-                "(int, float, str, bool, list, dict, or None). "
-                "For problems returning floats (directly or inside lists/dicts), "
-                "explicitly state rounding to 4 decimal places in the description and "
-                "apply round(..., 4) in solution_code and expected_json. "
-                "Write unambiguous, self-contained problems with accurate test cases."
-            ),
-            input=(
-                f"Difficulty: {difficulty}\n"
-                f"Topic: {topic}\n"
-                f"Focus: {FOCUS_GUIDANCE[focus]}\n"
-                f"{avoid_line}"
-                "Include 2 visible example test cases and 3 hidden edge-case test cases. "
-                "Make sure solution_code passes every test case."
-            ),
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": CodingProblem.model_json_schema(),
-            },
-        )
-        problem = CodingProblem.model_validate_json(interaction.output_text)
-        passed, _ = run_tests(
-            problem.solution_code,
-            problem.function_name,
-            [case.model_dump() for case in problem.test_cases],
-        )
-        if passed:
-            return problem
+        try:
+            interaction = client.interactions.create(
+                model="gemini-helium",
+                system_instruction=(
+                    "You are a senior machine learning and software engineer designing "
+                    "practical LeetCode-style Python coding problems. "
+                    "Use Python standard library only (no numpy, pandas, scipy, or sklearn). "
+                    "All function inputs and return values must be JSON-serializable "
+                    "(int, float, str, bool, list, dict, or None). "
+                    "For problems returning floats (directly or inside lists/dicts), "
+                    "explicitly state rounding to 4 decimal places in the description and "
+                    "apply round(..., 4) in solution_code and expected_json. "
+                    "Double-check that solution_code matches every expected_json exactly. "
+                    "Write unambiguous, self-contained problems with accurate test cases."
+                ),
+                input=(
+                    f"Difficulty: {difficulty}\n"
+                    f"Topic: {topic}\n"
+                    f"Focus: {FOCUS_GUIDANCE[focus]}\n"
+                    f"{avoid_line}"
+                    "Include 2 visible example test cases and 3 hidden edge-case test cases. "
+                    "Make sure solution_code passes every test case."
+                ),
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": CodingProblem.model_json_schema(),
+                },
+            )
+            problem = CodingProblem.model_validate_json(interaction.output_text)
+            if validate_problem_structure(problem):
+                return problem
+            last_error = "Generated problem had invalid syntax or JSON test cases."
+        except Exception as exc:
+            last_error = str(exc)
 
-    raise RuntimeError("Generated problem failed verification. Try again.")
+    raise RuntimeError(last_error or "Generated problem failed validation. Try again.")
 
 
 inject_styles()
@@ -300,6 +322,20 @@ with st.sidebar:
         f'<p class="quiet-meta">{stats_line}</p>'
     )
 
+    st.html('<p class="section-label">API Key</p>')
+    api_key = st.text_input(
+        "Gemini API Key",
+        type="password",
+        placeholder="Paste your Gemini API key",
+        label_visibility="collapsed",
+        key="api_key_input",
+    ).strip()
+    if api_key:
+        st.session_state["api_key"] = api_key
+    else:
+        st.session_state.pop("api_key", None)
+
+    st.divider()
     st.html('<p class="section-label">New Problem</p>')
     difficulty = st.selectbox("Difficulty", ["Easy", "Medium", "Hard"], index=0)
     focus = st.selectbox("Focus", list(TOPICS_BY_FOCUS.keys()), index=0)
@@ -343,7 +379,7 @@ with st.sidebar:
         ]
 
     current_id = st.session_state.get("current_id")
-    with st.container(height=320, border=False, key="history-list"):
+    with st.container(height=280, border=False, key="history-list"):
         if not filtered:
             st.caption("No problems yet.")
         for entry in reversed(filtered):
@@ -362,33 +398,71 @@ with st.sidebar:
                 activate_problem(entry)
                 st.rerun()
 
+    st.download_button(
+        "Export JSON",
+        data=json.dumps(history, indent=2, ensure_ascii=False),
+        file_name="history.json",
+        mime="application/json",
+        width="stretch",
+    )
+    uploaded = st.file_uploader(
+        "Import history",
+        type="json",
+        label_visibility="collapsed",
+    )
+    if uploaded is not None and uploaded.file_id != st.session_state.get("last_import_id"):
+        st.session_state["last_import_id"] = uploaded.file_id
+        try:
+            imported = sanitize_imported_history(json.loads(uploaded.getvalue().decode("utf-8")))
+            save_history(imported)
+            st.session_state.pop("problem", None)
+            st.session_state.pop("current_id", None)
+            st.session_state.pop("results", None)
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Invalid history file: {exc}")
+
     st.divider()
     st.caption("Theme: open ⋮ menu → Settings → Theme (Light / Dark / System).")
 
+active_api_key = st.session_state.get("api_key", "")
+
 if generate_clicked:
-    last_topic = history[-1]["problem"]["topic"] if history else None
-    recent_titles = [entry["problem"]["title"] for entry in history[-15:]]
-    chosen_topic = pick_random_topic(focus, last_topic)
-    try:
-        with st.spinner(f"Generating ({chosen_topic})..."):
-            new_problem = generate_problem(difficulty, focus, chosen_topic, recent_titles)
-        new_entry = {
-            "id": uuid4().hex[:8],
-            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "passed": False,
-            "passed_at": None,
-            "user_code": new_problem.starter_code,
-            "problem": new_problem.model_dump(),
-        }
-        history.append(new_entry)
-        save_history(history)
-        activate_problem(new_entry)
-        st.rerun()
-    except Exception as exc:
-        st.error(f"Generation failed: {exc}")
+    if not active_api_key:
+        st.error("Enter your Gemini API key in the sidebar first.")
+    else:
+        last_topic = history[-1]["problem"]["topic"] if history else None
+        recent_titles = [entry["problem"]["title"] for entry in history[-15:]]
+        chosen_topic = pick_random_topic(focus, last_topic)
+        try:
+            with st.spinner(f"Generating ({chosen_topic})..."):
+                new_problem = generate_problem(
+                    difficulty,
+                    focus,
+                    chosen_topic,
+                    recent_titles,
+                    active_api_key,
+                )
+            new_entry = {
+                "id": uuid4().hex[:8],
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                "passed": False,
+                "passed_at": None,
+                "user_code": new_problem.starter_code,
+                "problem": new_problem.model_dump(),
+            }
+            history.append(new_entry)
+            save_history(history)
+            activate_problem(new_entry)
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Generation failed: {exc}")
 
 if "problem" not in st.session_state:
-    st.markdown("Select a difficulty and focus in the sidebar, then click **Generate**.")
+    st.markdown(
+        "Enter your **Gemini API key** in the sidebar (stored only in this browser session), "
+        "then click **Generate** — or import a saved `history.json`."
+    )
     st.stop()
 
 problem = st.session_state["problem"]
@@ -509,22 +583,26 @@ with right_col:
         st.session_state["user_code"] = response.get("text", "")
 
     if run_clicked:
-        active_code = st.session_state.get("user_code", problem.starter_code)
-        with st.spinner("Running..."):
-            passed, results = run_tests(
-                active_code,
-                problem.function_name,
-                [case.model_dump() for case in problem.test_cases],
-            )
-        st.session_state["results"] = (passed, results)
-        if current_entry is not None:
-            if passed or not current_entry.get("passed"):
-                current_entry["user_code"] = active_code
-            if passed and not current_entry.get("passed"):
-                current_entry["passed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-            current_entry["passed"] = current_entry.get("passed", False) or passed
-            save_history(history)
-            st.rerun()
+        if not active_api_key:
+            st.error("Enter your Gemini API key in the sidebar first.")
+        else:
+            active_code = st.session_state.get("user_code", problem.starter_code)
+            with st.spinner("Grading..."):
+                passed, results = run_tests(
+                    active_code,
+                    problem.function_name,
+                    [case.model_dump() for case in problem.test_cases],
+                    active_api_key,
+                )
+            st.session_state["results"] = (passed, results)
+            if current_entry is not None:
+                if passed or not current_entry.get("passed"):
+                    current_entry["user_code"] = active_code
+                if passed and not current_entry.get("passed"):
+                    current_entry["passed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                current_entry["passed"] = current_entry.get("passed", False) or passed
+                save_history(history)
+                st.rerun()
 
     st.divider()
     st.html('<p class="section-label">Test Results</p>')
