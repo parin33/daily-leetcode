@@ -2,3 +2,4 @@ streamlit
 google-genai
 pydantic
 streamlit-code-editor
+google-cloud-firestore

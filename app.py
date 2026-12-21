@@ -4,6 +4,7 @@ import html
 import json
 import pprint
 import random
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -24,6 +25,7 @@ st.set_page_config(
 
 CSS_FILE = Path("assets/styles.css")
 HISTORY_FILE = Path("history.json")
+FIRESTORE_COLLECTION = "daily_leetcode_history"
 
 DS_ML_TOPICS = [
     "Data Wrangling and Cleaning",
@@ -111,6 +113,35 @@ def get_secret(name: str) -> str:
         return ""
 
 
+def get_firebase_credentials() -> str:
+    try:
+        section = st.secrets.get("firebase")
+        if section and "credentials_json" in section:
+            return str(section["credentials_json"]).strip()
+    except Exception:
+        return ""
+    return ""
+
+
+@st.cache_resource
+def get_firestore_client(credentials_json: str):
+    from google.cloud import firestore
+    from google.oauth2 import service_account
+
+    info = json.loads(credentials_json)
+    if isinstance(info.get("private_key"), str):
+        info["private_key"] = info["private_key"].replace("\\n", "\n")
+    creds = service_account.Credentials.from_service_account_info(info)
+    return firestore.Client(credentials=creds, project=info.get("project_id"))
+
+
+def safe_doc_id(raw_id: object) -> str:
+    text = str(raw_id or "").strip().replace("/", "_")
+    if not text or text in {".", ".."} or re.fullmatch(r"__.*__", text):
+        return uuid4().hex[:8]
+    return text[:200]
+
+
 def sanitize_imported_history(raw_data) -> list[dict]:
     if not isinstance(raw_data, list):
         raise ValueError("History file must be a JSON array.")
@@ -123,7 +154,7 @@ def sanitize_imported_history(raw_data) -> list[dict]:
             problem = CodingProblem.model_validate(item["problem"])
         except Exception:
             continue
-        entry_id = str(item.get("id") or uuid4().hex[:8])
+        entry_id = safe_doc_id(item.get("id"))
         if entry_id in seen_ids:
             entry_id = uuid4().hex[:8]
         seen_ids.add(entry_id)
@@ -138,27 +169,60 @@ def sanitize_imported_history(raw_data) -> list[dict]:
     return cleaned
 
 
-def load_history(is_owner: bool) -> list[dict]:
-    if is_owner:
-        if not HISTORY_FILE.exists():
-            return []
-        try:
-            raw_data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
-            return sanitize_imported_history(raw_data)
-        except Exception:
-            return []
-    return st.session_state.setdefault("history", [])
+def load_local_history() -> list[dict]:
+    if not HISTORY_FILE.exists():
+        return []
+    try:
+        raw_data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        return sanitize_imported_history(raw_data)
+    except Exception:
+        return []
 
 
-def save_history(history: list[dict], is_owner: bool) -> None:
-    st.session_state["history"] = history
-    if is_owner:
-        tmp_file = HISTORY_FILE.with_name(f"{HISTORY_FILE.stem}_{uuid4().hex[:6]}.tmp")
-        tmp_file.write_text(
-            json.dumps(history, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        tmp_file.replace(HISTORY_FILE)
+def save_local_history(history: list[dict]) -> None:
+    tmp_file = HISTORY_FILE.with_name(f"{HISTORY_FILE.stem}_{uuid4().hex[:6]}.tmp")
+    tmp_file.write_text(
+        json.dumps(history, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    tmp_file.replace(HISTORY_FILE)
+
+
+def firestore_load_all(db) -> list[dict]:
+    docs = db.collection(FIRESTORE_COLLECTION).stream()
+    raw = []
+    for doc in docs:
+        data = doc.to_dict() or {}
+        data.setdefault("id", doc.id)
+        raw.append(data)
+    cleaned = sanitize_imported_history(raw)
+    cleaned.sort(key=lambda item: (item.get("created_at", ""), item.get("id", "")))
+    return cleaned
+
+
+def firestore_upsert(db, entry: dict) -> None:
+    db.collection(FIRESTORE_COLLECTION).document(entry["id"]).set(entry)
+
+
+def firestore_delete(db, entry_id: str) -> None:
+    db.collection(FIRESTORE_COLLECTION).document(entry_id).delete()
+
+
+def firestore_replace_all(db, history: list[dict]) -> None:
+    col = db.collection(FIRESTORE_COLLECTION)
+    existing_ids = {doc.id for doc in col.select([]).stream()}
+    new_ids = {entry["id"] for entry in history}
+    ops = [("delete", doc_id, None) for doc_id in (existing_ids - new_ids)]
+    ops.extend(("set", entry["id"], entry) for entry in history)
+    for start in range(0, len(ops), 400):
+        batch = db.batch()
+        for kind, doc_id, payload in ops[start : start + 400]:
+            ref = col.document(doc_id)
+            if kind == "delete":
+                batch.delete(ref)
+            else:
+                batch.set(ref, payload)
+        batch.commit()
 
 
 def clear_active_problem() -> None:
@@ -336,8 +400,11 @@ inject_styles()
 
 server_api_key = get_secret("GEMINI_API_KEY")
 app_password = get_secret("APP_PASSWORD")
+firebase_creds = get_firebase_credentials()
 has_passphrase = bool(app_password and server_api_key)
 is_owner = False
+db = None
+storage_error = None
 
 with st.sidebar:
     st.html('<p class="wordmark">daily-leetcode</p>')
@@ -362,22 +429,51 @@ with st.sidebar:
             ):
                 st.session_state["api_key"] = server_api_key
                 is_owner = True
-                st.caption("Unlocked owner key (history.json).")
             else:
                 st.session_state["api_key"] = entered
         else:
             st.session_state.pop("api_key", None)
 
-    prev_owner = st.session_state.get("is_owner", False)
-    if prev_owner != is_owner:
-        st.session_state["is_owner"] = is_owner
+    if is_owner and firebase_creds:
+        try:
+            db = get_firestore_client(firebase_creds)
+            storage_mode = "firestore"
+            st.caption("Unlocked owner key (Firestore).")
+        except Exception as exc:
+            storage_mode = "session"
+            storage_error = f"Firestore connection failed: {exc}"
+            st.caption("Unlocked owner key (Firestore error).")
+    elif is_owner:
+        storage_mode = "file"
+        if app_password:
+            st.caption("Unlocked owner key (history.json).")
+    else:
+        storage_mode = "session"
+
+    prev_mode = st.session_state.get("storage_mode", "session")
+    if prev_mode != storage_mode:
+        st.session_state["storage_mode"] = storage_mode
         clear_active_problem()
-        if not is_owner:
+        st.session_state.pop("history_loaded", None)
+        if storage_mode == "session":
             st.session_state["history"] = []
 
-    history = load_history(is_owner)
-    if is_owner:
-        st.session_state["history"] = history
+    if storage_mode == "firestore":
+        if not st.session_state.get("history_loaded"):
+            try:
+                st.session_state["history"] = firestore_load_all(db)
+                st.session_state["history_loaded"] = True
+            except Exception as exc:
+                st.session_state["history"] = []
+                storage_error = f"Failed to load history from Firestore: {exc}"
+        history = st.session_state.get("history", [])
+    elif storage_mode == "file":
+        if not st.session_state.get("history_loaded"):
+            st.session_state["history"] = load_local_history()
+            st.session_state["history_loaded"] = True
+        history = st.session_state.get("history", [])
+    else:
+        history = st.session_state.setdefault("history", [])
 
     total_count = len(history)
     solved_count = sum(1 for entry in history if entry.get("passed"))
@@ -401,7 +497,24 @@ with st.sidebar:
     )
 
     st.divider()
-    st.html('<p class="section-label">History</p>')
+    if storage_mode == "firestore":
+        hist_head, sync_col = st.columns([0.78, 0.22])
+        with hist_head:
+            st.html('<p class="section-label">History</p>')
+        with sync_col:
+            if st.button(
+                "",
+                key="sync_history",
+                icon=":material/sync:",
+                type="tertiary",
+                help="Sync from Firestore",
+            ):
+                st.session_state.pop("history_loaded", None)
+                clear_active_problem()
+                st.rerun()
+    else:
+        st.html('<p class="section-label">History</p>')
+
     history_filter = (
         st.segmented_control(
             "Filter history",
@@ -469,7 +582,12 @@ with st.sidebar:
         st.session_state["last_import_id"] = uploaded.file_id
         try:
             imported = sanitize_imported_history(json.loads(uploaded.getvalue().decode("utf-8")))
-            save_history(imported, is_owner)
+            if storage_mode == "firestore":
+                firestore_replace_all(db, imported)
+            elif storage_mode == "file":
+                save_local_history(imported)
+            st.session_state["history"] = imported
+            st.session_state["history_loaded"] = True
             clear_active_problem()
             st.rerun()
         except Exception as exc:
@@ -477,6 +595,13 @@ with st.sidebar:
 
     st.divider()
     st.caption("Theme: open ⋮ menu → Settings → Theme (Light / Dark / System).")
+
+if storage_error:
+    st.error(storage_error)
+
+flash_error = st.session_state.pop("storage_flash_error", None)
+if flash_error:
+    st.error(flash_error)
 
 active_api_key = st.session_state.get("api_key", "")
 missing_key_msg = (
@@ -503,14 +628,18 @@ if generate_clicked:
                 )
             new_entry = {
                 "id": uuid4().hex[:8],
-                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "passed": False,
                 "passed_at": None,
                 "user_code": new_problem.starter_code,
                 "problem": new_problem.model_dump(),
             }
+            if storage_mode == "firestore":
+                firestore_upsert(db, new_entry)
             history.append(new_entry)
-            save_history(history, is_owner)
+            if storage_mode == "file":
+                save_local_history(history)
+            st.session_state["history"] = history
             activate_problem(new_entry)
             st.rerun()
         except Exception as exc:
@@ -556,10 +685,17 @@ with left_col:
             type="tertiary",
             help="Delete from history",
         ):
-            history = [entry for entry in history if entry["id"] != current_id]
-            save_history(history, is_owner)
-            clear_active_problem()
-            st.rerun()
+            try:
+                if storage_mode == "firestore":
+                    firestore_delete(db, current_id)
+                history = [entry for entry in history if entry["id"] != current_id]
+                if storage_mode == "file":
+                    save_local_history(history)
+                st.session_state["history"] = history
+                clear_active_problem()
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Delete failed: {exc}")
 
     tab_desc, tab_hints, tab_sol = st.tabs(["Description", "Hints", "Solution"])
 
@@ -665,9 +801,16 @@ with right_col:
                 if passed or not current_entry.get("passed"):
                     current_entry["user_code"] = active_code
                 if passed and not current_entry.get("passed"):
-                    current_entry["passed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    current_entry["passed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 current_entry["passed"] = current_entry.get("passed", False) or passed
-                save_history(history, is_owner)
+                try:
+                    if storage_mode == "firestore":
+                        firestore_upsert(db, current_entry)
+                    elif storage_mode == "file":
+                        save_local_history(history)
+                except Exception as exc:
+                    st.session_state["storage_flash_error"] = f"Save failed: {exc}"
+                st.session_state["history"] = history
                 st.rerun()
 
     st.divider()
