@@ -1,0 +1,573 @@
+import ast
+import html
+import json
+import pprint
+import random
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Literal
+from uuid import uuid4
+
+import streamlit as st
+from code_editor import code_editor
+from google import genai
+from pydantic import BaseModel, Field
+
+from runner import run_tests
+
+st.set_page_config(
+    page_title="daily-leetcode",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+HISTORY_FILE = Path("history.json")
+CSS_FILE = Path("assets/styles.css")
+
+DS_ML_TOPICS = [
+    "Data Wrangling and Cleaning",
+    "Feature Engineering and Preprocessing",
+    "Statistics and Probability",
+    "ML Evaluation Metrics",
+    "ML Algorithms from Scratch",
+    "Linear Algebra and Matrix Ops",
+    "Time Series and Window Functions",
+    "NLP and Text Processing",
+]
+
+GENERAL_TOPICS = [
+    "Arrays and Hashing",
+    "Two Pointers and Sliding Window",
+    "Stacks, Queues, and Linked Lists",
+    "Binary Search and Sorting",
+    "Trees and Graphs",
+    "Dynamic Programming and Greedy",
+    "Python Engineering and Pipelines",
+]
+
+TOPICS_BY_FOCUS = {
+    "Balanced (DS/ML + General)": DS_ML_TOPICS + GENERAL_TOPICS,
+    "DS & ML Fundamentals": DS_ML_TOPICS,
+    "General Coding & Algorithms": GENERAL_TOPICS,
+}
+
+FOCUS_GUIDANCE = {
+    "Balanced (DS/ML + General)": (
+        "Prioritize data science and machine learning contexts, while also "
+        "including general algorithmic, data structure, or Python engineering "
+        "problems that sharpen overall coding skill."
+    ),
+    "DS & ML Fundamentals": (
+        "Focus directly on implementing core data science, statistics, "
+        "evaluation metric, preprocessing, or ML mechanics from scratch."
+    ),
+    "General Coding & Algorithms": (
+        "Focus on general Python problem-solving, data structures, and "
+        "algorithms, optionally framed around realistic data or ML scenarios."
+    ),
+}
+
+
+class TestCase(BaseModel):
+    args_json: str = Field(
+        description="Valid JSON array of positional arguments, e.g. '[[1.0, 2.0, 3.0], 2]'"
+    )
+    expected_json: str = Field(
+        description="Valid JSON expected return value, e.g. '2.0'"
+    )
+    is_hidden: bool = Field(
+        description="False for visible examples, True for hidden edge cases"
+    )
+
+
+class CodingProblem(BaseModel):
+    title: str
+    difficulty: Literal["Easy", "Medium", "Hard"]
+    topic: str
+    description: str
+    constraints: list[str]
+    function_name: str
+    starter_code: str = Field(
+        description="Multi-line PEP 8 Python function stub with newlines and 4-space indentation"
+    )
+    test_cases: list[TestCase]
+    hints: list[str]
+    solution_code: str = Field(
+        description="Multi-line PEP 8 Python solution using newlines and 4-space indentation, no semicolons"
+    )
+    explanation: str
+
+
+def inject_styles() -> None:
+    if CSS_FILE.exists():
+        st.html(f"<style>{CSS_FILE.read_text(encoding='utf-8')}</style>")
+
+
+def load_history() -> list[dict]:
+    if not HISTORY_FILE.exists():
+        return []
+    try:
+        data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (json.JSONDecodeError, OSError):
+        return []
+
+
+def save_history(history: list[dict]) -> None:
+    HISTORY_FILE.write_text(
+        json.dumps(history, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def pick_random_topic(focus: str, last_topic: str | None = None) -> str:
+    pool = TOPICS_BY_FOCUS[focus]
+    candidates = [topic for topic in pool if topic != last_topic] or pool
+    return random.choice(candidates)
+
+
+def compute_streak(history: list[dict]) -> int:
+    passed_dates = set()
+    for entry in history:
+        if entry.get("passed"):
+            stamp = entry.get("passed_at") or entry.get("created_at", "")
+            if len(stamp) >= 10:
+                passed_dates.add(stamp[:10])
+    if not passed_dates:
+        return 0
+    today = datetime.now().date()
+    cursor = today if today.isoformat() in passed_dates else today - timedelta(days=1)
+    streak = 0
+    while cursor.isoformat() in passed_dates:
+        streak += 1
+        cursor -= timedelta(days=1)
+    return streak
+
+
+def activate_problem(entry: dict) -> None:
+    problem = CodingProblem.model_validate(entry["problem"])
+    code = entry.get("user_code") or problem.starter_code
+    st.session_state["current_id"] = entry["id"]
+    st.session_state["problem"] = problem
+    st.session_state["editor_seed"] = code
+    st.session_state["user_code"] = code
+    st.session_state["editor_rev"] = st.session_state.get("editor_rev", 0) + 1
+    st.session_state.pop("results", None)
+
+
+def get_param_names(starter_code: str, function_name: str) -> list[str]:
+    try:
+        tree = ast.parse(starter_code)
+    except SyntaxError:
+        return []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == function_name:
+            return [arg.arg for arg in node.args.posonlyargs + node.args.args]
+    return []
+
+
+def is_scalar(value) -> bool:
+    return value is None or isinstance(value, (bool, int, float, str))
+
+
+def format_value(value) -> str:
+    if is_scalar(value):
+        return repr(value)
+    if (
+        isinstance(value, list)
+        and value
+        and all(
+            isinstance(row, list) and row and all(is_scalar(cell) for cell in row)
+            for row in value
+        )
+    ):
+        row_len = len(value[0])
+        if all(len(row) == row_len for row in value):
+            col_widths = [
+                max(len(repr(row[col])) for row in value)
+                for col in range(row_len)
+            ]
+            lines = []
+            for row in value:
+                cells = [
+                    repr(cell).ljust(col_widths[col])
+                    if isinstance(cell, str)
+                    else repr(cell).rjust(col_widths[col])
+                    for col, cell in enumerate(row)
+                ]
+                lines.append(f"    [{', '.join(cells)}],")
+            return "[\n" + "\n".join(lines) + "\n]"
+        lines = [f"    [{', '.join(repr(cell) for cell in row)}]," for row in value]
+        return "[\n" + "\n".join(lines) + "\n]"
+    single_line = repr(value)
+    if len(single_line) <= 68:
+        return single_line
+    return pprint.pformat(value, indent=2, width=68, sort_dicts=False)
+
+
+def format_args(args_json: str, param_names: list[str] | None = None) -> str:
+    try:
+        args = json.loads(args_json)
+    except json.JSONDecodeError:
+        return args_json
+    if not isinstance(args, list):
+        return format_value(args)
+    use_names = bool(param_names) and len(param_names) == len(args)
+    blocks = [
+        f"{param_names[idx]} = {format_value(arg)}" if use_names else format_value(arg)
+        for idx, arg in enumerate(args)
+    ]
+    return "\n\n".join(blocks)
+
+
+def format_json_value(raw_json: str) -> str:
+    try:
+        return format_value(json.loads(raw_json))
+    except json.JSONDecodeError:
+        return raw_json
+
+
+def generate_problem(
+    difficulty: str,
+    focus: str,
+    topic: str,
+    avoid_titles: list[str],
+    max_attempts: int = 2,
+) -> CodingProblem:
+    client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+    avoid_line = (
+        f"Avoid duplicating these recent problem titles: {', '.join(avoid_titles)}\n"
+        if avoid_titles
+        else ""
+    )
+
+    for _ in range(max_attempts):
+        interaction = client.interactions.create(
+            model="gemini-helium",
+            system_instruction=(
+                "You are a senior machine learning and software engineer designing "
+                "practical LeetCode-style Python coding problems. "
+                "Use Python standard library only (no numpy, pandas, scipy, or sklearn). "
+                "All function inputs and return values must be JSON-serializable "
+                "(int, float, str, bool, list, dict, or None). "
+                "For problems returning floats (directly or inside lists/dicts), "
+                "explicitly state rounding to 4 decimal places in the description and "
+                "apply round(..., 4) in solution_code and expected_json. "
+                "Write unambiguous, self-contained problems with accurate test cases."
+            ),
+            input=(
+                f"Difficulty: {difficulty}\n"
+                f"Topic: {topic}\n"
+                f"Focus: {FOCUS_GUIDANCE[focus]}\n"
+                f"{avoid_line}"
+                "Include 2 visible example test cases and 3 hidden edge-case test cases. "
+                "Make sure solution_code passes every test case."
+            ),
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": CodingProblem.model_json_schema(),
+            },
+        )
+        problem = CodingProblem.model_validate_json(interaction.output_text)
+        passed, _ = run_tests(
+            problem.solution_code,
+            problem.function_name,
+            [case.model_dump() for case in problem.test_cases],
+        )
+        if passed:
+            return problem
+
+    raise RuntimeError("Generated problem failed verification. Try again.")
+
+
+inject_styles()
+history = load_history()
+
+total_count = len(history)
+solved_count = sum(1 for entry in history if entry.get("passed"))
+streak_days = compute_streak(history)
+stats_line = f"{solved_count}/{total_count} solved"
+if streak_days > 0:
+    stats_line = f"{stats_line} · {streak_days}d streak"
+
+if "problem" not in st.session_state and history:
+    activate_problem(history[-1])
+
+with st.sidebar:
+    st.html(
+        f'<p class="wordmark">daily-leetcode</p>'
+        f'<p class="quiet-meta">{stats_line}</p>'
+    )
+
+    st.html('<p class="section-label">New Problem</p>')
+    difficulty = st.selectbox("Difficulty", ["Easy", "Medium", "Hard"], index=0)
+    focus = st.selectbox("Focus", list(TOPICS_BY_FOCUS.keys()), index=0)
+    generate_clicked = st.button(
+        "Generate",
+        type="primary",
+        width="stretch",
+    )
+
+    st.divider()
+    st.html('<p class="section-label">History</p>')
+    history_filter = (
+        st.segmented_control(
+            "Filter history",
+            ["All", "Passed", "Unsolved"],
+            default="All",
+            label_visibility="collapsed",
+            width="stretch",
+        )
+        or "All"
+    )
+    search_query = st.text_input(
+        "Search",
+        placeholder="Filter by title or topic",
+        label_visibility="collapsed",
+    ).strip().lower()
+
+    if history_filter == "Passed":
+        filtered = [entry for entry in history if entry.get("passed")]
+    elif history_filter == "Unsolved":
+        filtered = [entry for entry in history if not entry.get("passed")]
+    else:
+        filtered = history
+
+    if search_query:
+        filtered = [
+            entry
+            for entry in filtered
+            if search_query in entry["problem"]["title"].lower()
+            or search_query in entry["problem"]["topic"].lower()
+        ]
+
+    current_id = st.session_state.get("current_id")
+    with st.container(height=320, border=False, key="history-list"):
+        if not filtered:
+            st.caption("No problems yet.")
+        for entry in reversed(filtered):
+            is_active = entry["id"] == current_id
+            marker = "[x]" if entry.get("passed") else "[ ]"
+            title = entry["problem"]["title"]
+            short_title = title if len(title) <= 26 else title[:23] + "..."
+            btn_type = "secondary" if is_active else "tertiary"
+            if st.button(
+                f"{marker} {short_title}",
+                key=f"hist_{entry['id']}",
+                type=btn_type,
+                help=f"{title} — {entry['problem']['difficulty']}, {entry['problem']['topic']} ({entry['created_at']})",
+                width="stretch",
+            ):
+                activate_problem(entry)
+                st.rerun()
+
+    st.divider()
+    st.caption("Theme: open ⋮ menu → Settings → Theme (Light / Dark / System).")
+
+if generate_clicked:
+    last_topic = history[-1]["problem"]["topic"] if history else None
+    recent_titles = [entry["problem"]["title"] for entry in history[-15:]]
+    chosen_topic = pick_random_topic(focus, last_topic)
+    try:
+        with st.spinner(f"Generating ({chosen_topic})..."):
+            new_problem = generate_problem(difficulty, focus, chosen_topic, recent_titles)
+        new_entry = {
+            "id": uuid4().hex[:8],
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "passed": False,
+            "passed_at": None,
+            "user_code": new_problem.starter_code,
+            "problem": new_problem.model_dump(),
+        }
+        history.append(new_entry)
+        save_history(history)
+        activate_problem(new_entry)
+        st.rerun()
+    except Exception as exc:
+        st.error(f"Generation failed: {exc}")
+
+if "problem" not in st.session_state:
+    st.markdown("Select a difficulty and focus in the sidebar, then click **Generate**.")
+    st.stop()
+
+problem = st.session_state["problem"]
+current_id = st.session_state.get("current_id")
+current_entry = next((entry for entry in history if entry["id"] == current_id), None)
+status_text = "Passed" if current_entry and current_entry.get("passed") else "Unsolved"
+param_names = get_param_names(problem.starter_code, problem.function_name)
+
+left_col, right_col = st.columns([0.98, 1.22], gap="large")
+
+with left_col:
+    head_title, head_delete = st.columns([0.9, 0.1])
+    with head_title:
+        st.html(
+            f'<p class="problem-title">{html.escape(problem.title)}</p>'
+            f'<p class="problem-meta">{html.escape(problem.difficulty)} · {html.escape(problem.topic)} · {status_text}</p>'
+        )
+    with head_delete:
+        if current_entry is not None and st.button(
+            "",
+            key="delete_current",
+            icon=":material/delete:",
+            type="tertiary",
+            help="Delete from history",
+        ):
+            history = [entry for entry in history if entry["id"] != current_id]
+            save_history(history)
+            st.session_state.pop("problem", None)
+            st.session_state.pop("current_id", None)
+            st.session_state.pop("results", None)
+            st.rerun()
+
+    tab_desc, tab_hints, tab_sol = st.tabs(["Description", "Hints", "Solution"])
+
+    with tab_desc:
+        st.markdown(problem.description)
+        st.divider()
+        st.markdown("**Examples**")
+        example_num = 1
+        for case in problem.test_cases:
+            if case.is_hidden:
+                continue
+            with st.container(border=True):
+                st.html(f'<p class="example-title">Example {example_num}</p>')
+                st.html('<p class="field-label">Input</p>')
+                st.code(
+                    format_args(case.args_json, param_names),
+                    language="python",
+                    wrap_lines=False,
+                )
+                st.html('<p class="field-label">Output</p>')
+                st.code(
+                    format_json_value(case.expected_json),
+                    language="python",
+                    wrap_lines=False,
+                )
+            example_num += 1
+
+        st.divider()
+        st.markdown("**Constraints**")
+        for item in problem.constraints:
+            st.markdown(f"- {item}")
+
+    with tab_hints:
+        for idx, hint in enumerate(problem.hints, start=1):
+            with st.expander(f"Hint {idx}"):
+                st.markdown(hint)
+
+    with tab_sol:
+        with st.expander("Show reference solution"):
+            st.code(problem.solution_code, language="python", line_numbers=True, wrap_lines=True)
+            st.markdown(problem.explanation)
+
+with right_col:
+    bar_file, bar_run, bar_reset = st.columns([0.58, 0.24, 0.18])
+    with bar_file:
+        st.html('<div class="file-label">solution.py</div>')
+    with bar_run:
+        run_clicked = st.button("Run Tests", type="primary", width="stretch")
+    with bar_reset:
+        reset_clicked = st.button("Reset", width="stretch")
+
+    if reset_clicked:
+        st.session_state["editor_seed"] = problem.starter_code
+        st.session_state["user_code"] = problem.starter_code
+        st.session_state["editor_rev"] = st.session_state.get("editor_rev", 0) + 1
+        st.session_state.pop("results", None)
+        st.rerun()
+
+    editor_key = f"editor_{current_id}_{st.session_state.get('editor_rev', 0)}"
+    response = code_editor(
+        st.session_state.get("editor_seed", problem.starter_code),
+        lang="python",
+        theme="default",
+        height=[19, 30],
+        shortcuts="vscode",
+        response_mode=["debounce", "blur"],
+        allow_reset=True,
+        options={
+            "wrap": True,
+            "showLineNumbers": True,
+            "fontSize": 13,
+            "fontFamily": "'IBM Plex Mono', monospace",
+            "tabSize": 4,
+            "highlightActiveLine": True,
+            "showPrintMargin": False,
+        },
+        key=editor_key,
+    )
+
+    last_id_key = f"last_resp_{editor_key}"
+    if (
+        response
+        and response.get("id")
+        and response["id"] != st.session_state.get(last_id_key)
+    ):
+        st.session_state[last_id_key] = response["id"]
+        st.session_state["user_code"] = response.get("text", "")
+
+    if run_clicked:
+        active_code = st.session_state.get("user_code", problem.starter_code)
+        with st.spinner("Running..."):
+            passed, results = run_tests(
+                active_code,
+                problem.function_name,
+                [case.model_dump() for case in problem.test_cases],
+            )
+        st.session_state["results"] = (passed, results)
+        if current_entry is not None:
+            if passed or not current_entry.get("passed"):
+                current_entry["user_code"] = active_code
+            if passed and not current_entry.get("passed"):
+                current_entry["passed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+            current_entry["passed"] = current_entry.get("passed", False) or passed
+            save_history(history)
+            st.rerun()
+
+    st.divider()
+    st.html('<p class="section-label">Test Results</p>')
+    if "results" not in st.session_state:
+        st.caption("Run tests to check your solution.")
+    else:
+        passed, results = st.session_state["results"]
+        if len(results) == 1 and "error" in results[0]:
+            st.error("Execution error")
+            st.code(results[0]["error"], language="text", wrap_lines=True)
+        else:
+            passed_total = sum(1 for r in results if r["passed"])
+            if passed:
+                st.success(f"Accepted · {passed_total}/{len(results)} passed")
+            else:
+                st.error(f"Failed · {passed_total}/{len(results)} passed")
+
+            tab_labels = [
+                f"{'Pass' if r['passed'] else 'Fail'} · {'Hidden' if r.get('is_hidden') else 'Case'} {i}"
+                for i, r in enumerate(results, start=1)
+            ]
+            case_tabs = st.tabs(tab_labels)
+            for i, (tab, r) in enumerate(zip(case_tabs, results), start=1):
+                with tab:
+                    if r.get("is_hidden"):
+                        st.write("Hidden test passed." if r["passed"] else "Hidden test failed.")
+                    else:
+                        if i - 1 < len(problem.test_cases):
+                            st.html('<p class="field-label">Input</p>')
+                            st.code(
+                                format_args(problem.test_cases[i - 1].args_json, param_names),
+                                language="python",
+                                wrap_lines=False,
+                            )
+                        st.html('<p class="field-label">Expected</p>')
+                        st.code(
+                            format_value(r["expected"]),
+                            language="python",
+                            wrap_lines=False,
+                        )
+                        st.html('<p class="field-label">Actual</p>')
+                        st.code(
+                            format_value(r["actual"]),
+                            language="python",
+                            wrap_lines=False,
+                        )

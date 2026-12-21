@@ -1,0 +1,37 @@
+[theme]
+baseRadius = "0.25rem"
+baseFontSize = 14
+codeFontSize = "0.84rem"
+showSidebarBorder = true
+showWidgetBorder = true
+font = "'IBM Plex Sans':https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&display=swap, sans-serif"
+headingFont = "'IBM Plex Sans':https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@500;600;700&display=swap, sans-serif"
+codeFont = "'IBM Plex Mono':https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&display=swap, monospace"
+
+[theme.sidebar]
+headingFont = "'Pixelify Sans':https://fonts.googleapis.com/css2?family=Pixelify+Sans:wght@400..700&display=swap, sans-serif"
+[theme.light]
+primaryColor = "#1F4E3D"
+backgroundColor = "#FAF9F6"
+secondaryBackgroundColor = "#F2F0EB"
+codeBackgroundColor = "#F2F0EB"
+textColor = "#1C1B18"
+borderColor = "#DCD9D0"
+
+[theme.light.sidebar]
+backgroundColor = "#F2F0EB"
+secondaryBackgroundColor = "#FAF9F6"
+borderColor = "#DCD9D0"
+
+[theme.dark]
+primaryColor = "#3B7A62"
+backgroundColor = "#161614"
+secondaryBackgroundColor = "#1F1F1C"
+codeBackgroundColor = "#1F1F1C"
+textColor = "#E6E4DD"
+borderColor = "#302F2B"
+
+[theme.dark.sidebar]
+backgroundColor = "#121210"
+secondaryBackgroundColor = "#1F1F1C"
+borderColor = "#2A2925"
